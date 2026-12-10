@@ -19,6 +19,7 @@ package provider
 import (
 	"context"
 	"fmt"
+	"time"
 
 	"github.com/go-logr/logr"
 	"k8s.io/apimachinery/pkg/labels"
@@ -28,8 +29,15 @@ import (
 	"sigs.k8s.io/custom-metrics-apiserver/pkg/provider/defaults"
 
 	kedav1alpha1 "github.com/kedacore/keda/v2/apis/keda/v1alpha1"
+	adaptermetrics "github.com/kedacore/keda/v2/pkg/metricscollector/adapter"
 	"github.com/kedacore/keda/v2/pkg/metricsservice"
 )
+
+type metricsServiceClient interface {
+	WaitForConnectionReady(ctx context.Context, logger logr.Logger) bool
+	GetServerURL() string
+	GetMetrics(ctx context.Context, scaledObjectName, scaledObjectNamespace, metricName string) (*external_metrics.ExternalMetricValueList, error)
+}
 
 // KedaProvider implements External Metrics Provider
 type KedaProvider struct {
@@ -37,7 +45,7 @@ type KedaProvider struct {
 
 	client client.Client
 
-	grpcClient metricsservice.GrpcClient
+	grpcClient metricsServiceClient
 }
 
 var (
@@ -48,9 +56,10 @@ var (
 
 // NewProvider returns an instance of KedaProvider
 func NewProvider(ctx context.Context, adapterLogger logr.Logger, client client.Client, grpcClient metricsservice.GrpcClient) provider.ExternalMetricsProvider {
+	gc := grpcClient
 	provider := &KedaProvider{
 		client:     client,
-		grpcClient: grpcClient,
+		grpcClient: &gc,
 	}
 	logger = adapterLogger.WithName("provider")
 	logger.Info("starting")
@@ -73,18 +82,26 @@ func NewProvider(ctx context.Context, adapterLogger logr.Logger, client client.C
 // implementation how to translate metricSelector to a filter for metric values.
 // Namespace can be used by the implementation for metric identification, access control or ignored.
 func (p *KedaProvider) GetExternalMetric(ctx context.Context, namespace string, metricSelector labels.Selector, info provider.ExternalMetricInfo) (*external_metrics.ExternalMetricValueList, error) {
+	startTime := time.Now()
+	status := adaptermetrics.StatusSuccess
+	defer func() {
+		adaptermetrics.RecordExternalMetricRequest(namespace, status, time.Since(startTime))
+	}()
+
 	// Note:
 	//		metric name and namespace is used to lookup for the CRD which contains configuration
 	// 		if not found then ignored and label selector is parsed for all the metrics
 	logger.V(1).Info("KEDA Metrics Server received request for external metrics", "namespace", namespace, "metric name", info.Metric, "metricSelector", metricSelector.String())
 	selector, err := labels.ConvertSelectorToLabelsMap(metricSelector.String())
 	if err != nil {
+		status = adaptermetrics.StatusInvalidSelector
 		logger.Error(err, "error converting Selector to Labels Map")
 		return nil, err
 	}
 
 	// Get Metrics from Metrics Service gRPC Server
 	if !p.grpcClient.WaitForConnectionReady(ctx, logger) {
+		status = adaptermetrics.StatusGRPCNotReady
 		grpcClientConnected = false
 		err := fmt.Errorf("timeout while waiting to establish gRPC connection to KEDA Metrics Service server")
 		logger.Error(err, "timeout", "server", p.grpcClient.GetServerURL())
@@ -98,6 +115,7 @@ func (p *KedaProvider) GetExternalMetric(ctx context.Context, namespace string, 
 	// selector is in form: `scaledobject.keda.sh/name: scaledobject-name`
 	scaledObjectName := selector.Get(kedav1alpha1.ScaledObjectOwnerAnnotation)
 	if scaledObjectName == "" {
+		status = adaptermetrics.StatusMissingScaledObject
 		err := fmt.Errorf("scaledObject name is not specified")
 		logger.Error(err, fmt.Sprintf("please specify scaledObject name, it needs to be set as value of label selector %q on the query", kedav1alpha1.ScaledObjectOwnerAnnotation))
 
@@ -105,6 +123,9 @@ func (p *KedaProvider) GetExternalMetric(ctx context.Context, namespace string, 
 	}
 
 	metrics, err := p.grpcClient.GetMetrics(ctx, scaledObjectName, namespace, info.Metric)
+	if err != nil {
+		status = adaptermetrics.StatusGRPCError
+	}
 	logger.V(1).WithValues("scaledObjectName", scaledObjectName, "scaledObjectNamespace", namespace, "metrics", metrics).Info("Receiving metrics")
 
 	return metrics, err
