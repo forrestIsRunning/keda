@@ -1226,6 +1226,100 @@ func (h *scaleHandler) getScalerState(ctx context.Context, scaler scalers.Scaler
 /// ----------             ScaledJob related methods               --------- ///
 /// --------------------------------------------------------------------------- ///
 
+type scaledJobScalerResult struct {
+	scalersMetrics  []scaledjob.ScalerMetrics
+	activeTriggers  []string
+	allTriggerNames []string
+	isError         bool
+}
+
+func (h *scaleHandler) pollScaledJobScaler(
+	ctx context.Context,
+	logger logr.Logger,
+	scaledJob *kedav1alpha1.ScaledJob,
+	scalersCache *cache.ScalersCache,
+	scalerIndex int,
+	scaler scalers.Scaler,
+	scalerConfig scalersconfig.ScalerConfig,
+) scaledJobScalerResult {
+	var res scaledJobScalerResult
+	scalerName := triggerNameForScaler(scaler, scalerConfig)
+	isActive := false
+	scalerType := fmt.Sprintf("%T:", scaler)
+
+	scalerLogger := log.WithValues("scaledJob.Name", scaledJob.Name, "Scaler", scalerType)
+
+	metricSpecs, err := scalersCache.GetMetricSpecForScalingForScaler(ctx, scalerIndex)
+	if err != nil {
+		if errors.Is(err, cache.ErrCacheClosed) {
+			return res
+		}
+		scalerLogger.Error(err, "Error getting scaler metric specs, but continue")
+		res.isError = true
+		return res
+	}
+
+	for _, spec := range metricSpecs {
+		// skip scaler that doesn't return any metric specs (usually External scaler with incorrect metadata)
+		// or skip cpu/memory resource scaler
+		if len(metricSpecs) < 1 || spec.External == nil {
+			continue
+		}
+		metricName := spec.External.Metric.Name
+		res.allTriggerNames = append(res.allTriggerNames, metricName)
+		metrics, isTriggerActive, latency, err := scalersCache.GetMetricsAndActivityForScaler(ctx, scalerIndex, metricName)
+		// Cache was replaced mid-read; the next poll uses the fresh cache.
+		if errors.Is(err, cache.ErrCacheClosed) {
+			continue
+		}
+		metricscollector.RecordScaledJobError(scaledJob.Namespace, scaledJob.Name, err)
+		if latency != -1 {
+			metricscollector.RecordScalerLatency(scaledJob.Namespace, scaledJob.Name, scalerName, scalerIndex, metricName, false, latency)
+		}
+		if err != nil {
+			scalerLogger.Error(err, "Error getting scaler metrics and activity, but continue")
+			scalersCache.Recorder.Eventf(scaledJob, nil, corev1.EventTypeWarning, eventreason.KEDAScalerFailed, eventreason.KEDAScalerFailed, "%s", err.Error())
+			res.isError = true
+			continue
+		}
+		if shouldSendRawMetrics(RawMetricsPollingInterval) {
+			// send the raw metric to all subscribed clients in a non-blocking fashion
+			go h.sendWhenSubscribed(scaledJob.Name, scaledJob.Namespace, scalerName, isTriggerActive, metrics)
+		}
+		if isTriggerActive {
+			isActive = true
+			res.activeTriggers = append(res.activeTriggers, metricName)
+		}
+		queueLength, maxValue, targetAverageValue := scaledjob.CalculateQueueLengthAndMaxValue(metrics, metricSpecs, scaledJob.MaxReplicaCount())
+
+		scalerLogger.V(1).Info("Scaler Metric value", "isTriggerActive", isTriggerActive, metricSpecs[0].External.Metric.Name, queueLength, "targetAverageValue", targetAverageValue)
+
+		res.scalersMetrics = append(res.scalersMetrics, scaledjob.ScalerMetrics{
+			QueueLength: queueLength,
+			MaxValue:    maxValue,
+			IsActive:    isActive,
+		})
+		for _, metric := range metrics {
+			metricValue := metric.Value.AsApproximateFloat64()
+			metricscollector.RecordScalerMetric(scaledJob.Namespace, scaledJob.Name, scalerName, scalerIndex, metric.MetricName, false, metricValue)
+		}
+
+		if isTriggerActive {
+			if spec.External != nil {
+				logger.V(1).Info("Scaler for scaledJob is active", "scaler", scalerName, "metricName", metricName)
+			}
+			if spec.Resource != nil {
+				logger.V(1).Info("Scaler for scaledJob is active", "scaler", scalerName, "metricName", spec.Resource.Name)
+			}
+		}
+
+		metricscollector.RecordScalerError(scaledJob.Namespace, scaledJob.Name, scalerName, scalerIndex, metricName, false, err)
+		metricscollector.RecordScalerActive(scaledJob.Namespace, scaledJob.Name, scalerName, scalerIndex, metricName, false, isTriggerActive)
+	}
+
+	return res
+}
+
 // getScaledJobMetrics returns metrics for specified metric name for a ScaledJob identified by its name and namespace.
 // It could either query the metric value directly from the scaler or from a cache, that's being stored for the scaler.
 func (h *scaleHandler) getScaledJobMetrics(ctx context.Context, scaledJob *kedav1alpha1.ScaledJob) ([]scaledjob.ScalerMetrics, bool, []string) {
@@ -1241,73 +1335,29 @@ func (h *scaleHandler) getScaledJobMetrics(ctx context.Context, scaledJob *kedav
 	var scalersMetrics []scaledjob.ScalerMetrics
 	var activeTriggers []string
 	var allTriggerNames []string
-	scalers, scalerConfigs := scalersCache.GetScalers()
-	for scalerIndex, scaler := range scalers {
-		scalerName := triggerNameForScaler(scalers[scalerIndex], scalerConfigs[scalerIndex])
-		isActive := false
-		scalerType := fmt.Sprintf("%T:", scaler)
-
-		scalerLogger := log.WithValues("scaledJob.Name", scaledJob.Name, "Scaler", scalerType)
-
-		metricSpecs := scaler.GetMetricSpecForScaling(ctx)
-
-		for _, spec := range metricSpecs {
-			// skip scaler that doesn't return any metric specs (usually External scaler with incorrect metadata)
-			// or skip cpu/memory resource scaler
-			if len(metricSpecs) < 1 || spec.External == nil {
-				continue
-			}
-			metricName := spec.External.Metric.Name
-			allTriggerNames = append(allTriggerNames, metricName)
-			metrics, isTriggerActive, latency, err := scalersCache.GetMetricsAndActivityForScaler(ctx, scalerIndex, metricName)
-			// Cache was replaced mid-read; the next poll uses the fresh cache.
-			if errors.Is(err, cache.ErrCacheClosed) {
-				continue
-			}
-			metricscollector.RecordScaledJobError(scaledJob.Namespace, scaledJob.Name, err)
-			if latency != -1 {
-				metricscollector.RecordScalerLatency(scaledJob.Namespace, scaledJob.Name, scalerName, scalerIndex, metricName, false, latency)
-			}
-			if err != nil {
-				scalerLogger.Error(err, "Error getting scaler metrics and activity, but continue")
-				scalersCache.Recorder.Eventf(scaledJob, nil, corev1.EventTypeWarning, eventreason.KEDAScalerFailed, eventreason.KEDAScalerFailed, "%s", err.Error())
-				isError = true
-				continue
-			}
-			if shouldSendRawMetrics(RawMetricsPollingInterval) {
-				// send the raw metric to all subscribed clients in a non-blocking fashion
-				go h.sendWhenSubscribed(scaledJob.Name, scaledJob.Namespace, scalerName, isTriggerActive, metrics)
-			}
-			if isTriggerActive {
-				isActive = true
-				activeTriggers = append(activeTriggers, metricName)
-			}
-			queueLength, maxValue, targetAverageValue := scaledjob.CalculateQueueLengthAndMaxValue(metrics, metricSpecs, scaledJob.MaxReplicaCount())
-
-			scalerLogger.V(1).Info("Scaler Metric value", "isTriggerActive", isTriggerActive, metricSpecs[0].External.Metric.Name, queueLength, "targetAverageValue", targetAverageValue)
-
-			scalersMetrics = append(scalersMetrics, scaledjob.ScalerMetrics{
-				QueueLength: queueLength,
-				MaxValue:    maxValue,
-				IsActive:    isActive,
-			})
-			for _, metric := range metrics {
-				metricValue := metric.Value.AsApproximateFloat64()
-				metricscollector.RecordScalerMetric(scaledJob.Namespace, scaledJob.Name, scalerName, scalerIndex, metric.MetricName, false, metricValue)
-			}
-
-			if isTriggerActive {
-				if spec.External != nil {
-					logger.V(1).Info("Scaler for scaledJob is active", "scaler", scalerName, "metricName", metricName)
-				}
-				if spec.Resource != nil {
-					logger.V(1).Info("Scaler for scaledJob is active", "scaler", scalerName, "metricName", spec.Resource.Name)
-				}
-			}
-
-			metricscollector.RecordScalerError(scaledJob.Namespace, scaledJob.Name, scalerName, scalerIndex, metricName, false, err)
-			metricscollector.RecordScalerActive(scaledJob.Namespace, scaledJob.Name, scalerName, scalerIndex, metricName, false, isTriggerActive)
+	allScalers, scalerConfigs := scalersCache.GetScalers()
+	results := make([]scaledJobScalerResult, len(allScalers))
+	if len(allScalers) == 1 {
+		results[0] = h.pollScaledJobScaler(ctx, logger, scaledJob, scalersCache, 0, allScalers[0], scalerConfigs[0])
+	} else if len(allScalers) > 1 {
+		var wg sync.WaitGroup
+		for scalerIndex := range allScalers {
+			wg.Add(1)
+			go func(idx int) {
+				defer wg.Done()
+				results[idx] = h.pollScaledJobScaler(ctx, logger, scaledJob, scalersCache, idx, allScalers[idx], scalerConfigs[idx])
+			}(scalerIndex)
 		}
+		wg.Wait()
+	}
+
+	for _, res := range results {
+		if res.isError {
+			isError = true
+		}
+		scalersMetrics = append(scalersMetrics, res.scalersMetrics...)
+		activeTriggers = append(activeTriggers, res.activeTriggers...)
+		allTriggerNames = append(allTriggerNames, res.allTriggerNames...)
 	}
 
 	// Update ExternalMetricNames in ScaledJob status
