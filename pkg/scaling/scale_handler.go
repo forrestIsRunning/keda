@@ -29,6 +29,7 @@ import (
 	"time"
 
 	"github.com/go-logr/logr"
+	"golang.org/x/sync/singleflight"
 	v2 "k8s.io/api/autoscaling/v2"
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/equality"
@@ -94,6 +95,7 @@ type scaleHandler struct {
 	recorder                 events.EventRecorder
 	scalerCaches             map[string]*cache.ScalersCache
 	scalerCachesLock         *sync.RWMutex
+	scalerBuildGroup         singleflight.Group
 	scaledObjectsMetricCache metricscache.MetricsCache
 	authClientSet            *authentication.AuthClientSet
 	rawMetricsSubscriptions  map[string]*RawMetricSubscriptions
@@ -542,106 +544,145 @@ func (h *scaleHandler) getScalersCacheForScaledObject(ctx context.Context, scale
 	return h.performGetScalersCache(ctx, key, nil, nil, "ScaledObject", scaledObjectNamespace, scaledObjectName)
 }
 
+func (h *scaleHandler) lookupScalersCache(key string, scalableObjectGeneration *int64) (*cache.ScalersCache, bool) {
+	h.scalerCachesLock.RLock()
+	defer h.scalerCachesLock.RUnlock()
+
+	cached, ok := h.scalerCaches[key]
+	if !ok {
+		return nil, false
+	}
+	if scalableObjectGeneration != nil && cached.ScalableObjectGeneration != *scalableObjectGeneration {
+		return nil, false
+	}
+	return cached, true
+}
+
+func scalersCacheSingleflightKey(key string, scalableObjectGeneration *int64) string {
+	if scalableObjectGeneration != nil {
+		return fmt.Sprintf("%s#%d", key, *scalableObjectGeneration)
+	}
+	return key
+}
+
 // performGetScalersCache returns cache for input scalableObject, it is common code used by GetScalersCache() and getScalersCacheForScaledObject() methods
 func (h *scaleHandler) performGetScalersCache(ctx context.Context, key string, scalableObject kedav1alpha1.ScalableObject, scalableObjectGeneration *int64, scalableObjectKind, scalableObjectNamespace, scalableObjectName string) (*cache.ScalersCache, error) {
-	h.scalerCachesLock.RLock()
-
-	if cache, ok := h.scalerCaches[key]; ok {
-		// generation was specified -> let's include it in the check as well
-		if scalableObjectGeneration != nil {
-			if cache.ScalableObjectGeneration == *scalableObjectGeneration {
-				h.scalerCachesLock.RUnlock()
-				return cache, nil
-			}
-		} else {
-			h.scalerCachesLock.RUnlock()
-			return cache, nil
-		}
+	if cached, ok := h.lookupScalersCache(key, scalableObjectGeneration); ok {
+		return cached, nil
 	}
 
-	h.scalerCachesLock.RUnlock()
+	sfKey := scalersCacheSingleflightKey(key, scalableObjectGeneration)
+	ch := h.scalerBuildGroup.DoChan(sfKey, func() (any, error) {
+		if cached, ok := h.lookupScalersCache(key, scalableObjectGeneration); ok {
+			return cached, nil
+		}
 
-	if scalableObject == nil {
-		switch scalableObjectKind {
-		case "ScaledObject":
-			scaledObject := &kedav1alpha1.ScaledObject{}
-			err := h.client.Get(ctx, types.NamespacedName{Name: scalableObjectName, Namespace: scalableObjectNamespace}, scaledObject)
-			if err != nil {
-				log.Error(err, "failed to get ScaledObject", "name", scalableObjectName, "namespace", scalableObjectNamespace)
+		// Decouple the shared cache build from any single caller's cancellation
+		// so that one caller timing out does not abort sibling waiters.
+		buildTimeout := max(h.globalHTTPTimeout, h.kubernetesAPITimeout)
+		if buildTimeout <= 0 {
+			buildTimeout = 30 * time.Second
+		}
+		buildCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), buildTimeout)
+		defer cancel()
+
+		obj := scalableObject
+		if obj == nil {
+			switch scalableObjectKind {
+			case "ScaledObject":
+				scaledObject := &kedav1alpha1.ScaledObject{}
+				err := h.client.Get(buildCtx, types.NamespacedName{Name: scalableObjectName, Namespace: scalableObjectNamespace}, scaledObject)
+				if err != nil {
+					log.Error(err, "failed to get ScaledObject", "name", scalableObjectName, "namespace", scalableObjectNamespace)
+					return nil, err
+				}
+				obj = scaledObject
+			case "ScaledJob":
+				scaledJob := &kedav1alpha1.ScaledJob{}
+				err := h.client.Get(buildCtx, types.NamespacedName{Name: scalableObjectName, Namespace: scalableObjectNamespace}, scaledJob)
+				if err != nil {
+					log.Error(err, "failed to get ScaledJob", "name", scalableObjectName, "namespace", scalableObjectNamespace)
+					return nil, err
+				}
+				obj = scaledJob
+			default:
+				err := fmt.Errorf("unknown ScalableObjectKind, got=%q", scalableObjectKind)
+				log.Error(err, "unknown kind", "name", scalableObjectName, "namespace", scalableObjectNamespace)
 				return nil, err
 			}
-			scalableObject = scaledObject
-		case "ScaledJob":
-			scaledJob := &kedav1alpha1.ScaledJob{}
-			err := h.client.Get(ctx, types.NamespacedName{Name: scalableObjectName, Namespace: scalableObjectNamespace}, scaledJob)
-			if err != nil {
-				log.Error(err, "failed to get ScaledJob", "name", scalableObjectName, "namespace", scalableObjectNamespace)
-				return nil, err
-			}
-			scalableObject = scaledJob
-		default:
-			err := fmt.Errorf("unknown ScalableObjectKind, got=%q", scalableObjectKind)
-			log.Error(err, "unknown kind", "name", scalableObjectName, "namespace", scalableObjectNamespace)
+		}
+
+		withTriggers, err := kedav1alpha1.AsDuckWithTriggers(obj)
+		if err != nil {
 			return nil, err
 		}
-	}
 
-	withTriggers, err := kedav1alpha1.AsDuckWithTriggers(scalableObject)
-	if err != nil {
-		return nil, err
-	}
-
-	podTemplateSpec, containerName, err := resolver.ResolveScaleTargetPodSpec(ctx, h.client, scalableObject)
-	if err != nil {
-		return nil, err
-	}
-
-	asMetricSource := false
-	switch obj := scalableObject.(type) {
-	case *kedav1alpha1.ScaledObject:
-		asMetricSource = obj.IsUsingModifiers()
-	default:
-	}
-
-	scalers, err := h.buildScalers(ctx, withTriggers, podTemplateSpec, containerName, asMetricSource)
-	if err != nil {
-		return nil, err
-	}
-
-	newCache := &cache.ScalersCache{
-		Scalers:                  scalers,
-		ScalableObjectGeneration: withTriggers.Generation,
-		Recorder:                 h.recorder,
-		ReaderDrainBudget:        max(5*time.Second, 2*h.globalHTTPTimeout),
-	}
-	switch obj := scalableObject.(type) {
-	case *kedav1alpha1.ScaledObject:
-		if obj.Spec.Advanced != nil && obj.Spec.Advanced.ScalingModifiers.Formula != "" {
-			// validate scalingModifiers struct and compile formula
-			program, err := kedav1alpha1.ValidateAndCompileScalingModifiers(obj)
-			if err != nil {
-				log.Error(err, "error validating-compiling scalingModifiers")
-				return nil, err
-			}
-			newCache.CompiledFormula = program
+		podTemplateSpec, containerName, err := resolver.ResolveScaleTargetPodSpec(buildCtx, h.client, obj)
+		if err != nil {
+			return nil, err
 		}
-		newCache.ScaledObject = obj
-	default:
+
+		asMetricSource := false
+		switch typedObj := obj.(type) {
+		case *kedav1alpha1.ScaledObject:
+			asMetricSource = typedObj.IsUsingModifiers()
+		default:
+		}
+
+		scalers, err := h.buildScalers(buildCtx, withTriggers, podTemplateSpec, containerName, asMetricSource)
+		if err != nil {
+			return nil, err
+		}
+
+		newCache := &cache.ScalersCache{
+			Scalers:                  scalers,
+			ScalableObjectGeneration: withTriggers.Generation,
+			Recorder:                 h.recorder,
+			ReaderDrainBudget:        max(5*time.Second, 2*h.globalHTTPTimeout),
+		}
+		switch typedObj := obj.(type) {
+		case *kedav1alpha1.ScaledObject:
+			if typedObj.Spec.Advanced != nil && typedObj.Spec.Advanced.ScalingModifiers.Formula != "" {
+				// validate scalingModifiers struct and compile formula
+				program, err := kedav1alpha1.ValidateAndCompileScalingModifiers(typedObj)
+				if err != nil {
+					log.Error(err, "error validating-compiling scalingModifiers")
+					return nil, err
+				}
+				newCache.CompiledFormula = program
+			}
+			newCache.ScaledObject = typedObj
+		default:
+		}
+
+		h.scalerCachesLock.Lock()
+		defer h.scalerCachesLock.Unlock()
+
+		if oldCache, ok := h.scalerCaches[key]; ok {
+			if oldCache.ScalableObjectGeneration > newCache.ScalableObjectGeneration {
+				go newCache.Close(buildCtx)
+				return oldCache, nil
+			}
+			// Scalers Close() could be impacted by timeouts, blocking the mutex
+			// until the timeout happens. Instead of locking the mutex, we take
+			// the old cache item and we close it in another goroutine, not locking
+			// the cache: https://github.com/kedacore/keda/issues/5083
+			go oldCache.Close(buildCtx)
+		}
+
+		h.scalerCaches[key] = newCache
+		return newCache, nil
+	})
+
+	select {
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	case res := <-ch:
+		if res.Err != nil {
+			return nil, res.Err
+		}
+		return res.Val.(*cache.ScalersCache), nil
 	}
-
-	h.scalerCachesLock.Lock()
-	defer h.scalerCachesLock.Unlock()
-
-	if oldCache, ok := h.scalerCaches[key]; ok {
-		// Scalers Close() could be impacted by timeouts, blocking the mutex
-		// until the timeout happens. Instead of locking the mutex, we take
-		// the old cache item and we close it in another goroutine, not locking
-		// the cache: https://github.com/kedacore/keda/issues/5083
-		go oldCache.Close(ctx)
-	}
-
-	h.scalerCaches[key] = newCache
-	return h.scalerCaches[key], nil
 }
 
 // ClearScalersCache invalidates the scalers cache for the input scalableObject.
@@ -656,6 +697,9 @@ func (h *scaleHandler) ClearScalersCache(ctx context.Context, scalableObject ked
 
 	h.scalerCachesLock.Lock()
 	defer h.scalerCachesLock.Unlock()
+	h.scalerBuildGroup.Forget(key)
+	gen := withTriggers.Generation
+	h.scalerBuildGroup.Forget(scalersCacheSingleflightKey(key, &gen))
 	if cache, ok := h.scalerCaches[key]; ok {
 		log.V(1).WithValues("key", key).Info("Removing entry from ScalersCache; scaler close runs asynchronously")
 		delete(h.scalerCaches, key)
